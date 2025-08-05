@@ -594,6 +594,29 @@ function m.VehicleEnter(p)
 	p._flagBrakelightsEnabled = false -- Internal flag for brakelights state.
 	p._flagHeadlightsEnabled = false -- Internal flag for headlights state (seems unused, local 'Lights' flag is used).
 
+	-- Calculate wheelbase and track width for Ackermann steering
+	local frontWheels = {}
+	local rearWheels = {}
+	for _, wheel in ipairs(p.Wheels) do
+		local relativePos = tos(p.Model.Engine.CFrame, wheel.Part.CFrame)
+		if relativePos.Z < 0 then
+			table.insert(frontWheels, wheel.Part)
+		else
+			table.insert(rearWheels, wheel.Part)
+		end
+	end
+
+	if #frontWheels >= 2 and #rearWheels >= 2 then
+		p.trackWidth = math.abs(frontWheels[1].Position.X - frontWheels[2].Position.X)
+		local frontAxleZ = (frontWheels[1].Position.Z + frontWheels[2].Position.Z) / 2
+		local rearAxleZ = (rearWheels[1].Position.Z + rearWheels[2].Position.Z) / 2
+		p.wheelbase = math.abs(frontAxleZ - rearAxleZ)
+	else
+		-- Fallback for vehicles with unusual wheel arrangements
+		p.trackWidth = 4
+		p.wheelbase = 8
+	end
+
 	-- Set up inverse kinematics for the player's arms on the steering wheel.
 	if p.Make ~= "Volt" then -- Volt might have different controls or no visible steering wheel.
 		p.IK = R15IKv2.BuildPacketArms(Character) -- Build an IK packet for the character's arms.
@@ -879,8 +902,23 @@ local function UpdateThruster(p, WheelThruster, EngineThruster, dt)
 	local DriftEmitter = Wheel:FindFirstChild("Drift") -- Find the Drift part/emitter.
 	-- Apply steering-like rotation to front wheels or handle drift particles for back wheels.
 	if RelativePos.Z < 0 then -- Check if it's a front wheel (negative Z relative to engine).
-		-- Apply rotation based on vehicle's smoothed steering rotation (p.RotY) and engine's angular velocity.
-		NewWheelCFrame = NewWheelCFrame * cfa(0, p.RotY * 0.4 + Engine.AssemblyAngularVelocity.Y * 0.2, 0)
+		local baseAngle = p.RotY * 0.4 -- Base steering angle from player input.
+		local finalAngle = baseAngle
+
+		-- Ackermann Steering Logic
+		if p.wheelbase and p.trackWidth and math.abs(baseAngle) > 0.001 then
+			local turnRadius = p.wheelbase / math.tan(baseAngle)
+			local wheelIsInside = (RelativePos.X > 0 and baseAngle > 0) or (RelativePos.X < 0 and baseAngle < 0)
+
+			if wheelIsInside then
+				finalAngle = math.atan(p.wheelbase / (turnRadius - p.trackWidth / 2))
+			else
+				finalAngle = math.atan(p.wheelbase / (turnRadius + p.trackWidth / 2))
+			end
+		end
+
+		-- Apply the final calculated angle plus angular velocity compensation
+		NewWheelCFrame = NewWheelCFrame * cfa(0, finalAngle + Engine.AssemblyAngularVelocity.Y * 0.2, 0)
 	elseif DriftEmitter and (Hit and (ShouldDrift or p.Drift)) then -- Check if a DriftEmitter part exists and conditions for emitting particles are met (on ground AND drifting). This condition is checked if the first condition (RelativePos.Z < 0) is false, meaning this section handles non-front wheels.
 		if DriftEmitter then -- Double check emitter exists.
 			p._didAnyWheelDrift = true -- Set flag indicating at least one wheel is drifting.
@@ -1183,7 +1221,8 @@ function m.UpdateEngine(p, EngineThruster, dt)
 	local TractionMag = p.TractionMag -- Get the calculated value.
 
 	-- Calculate Drag force.
-	local DragForce = -CoefDrag * RelativeVelocity * Speed * v3(0, 0, Forward < 0 and 80 or 1) -- Drag opposes velocity, scaled by speed. Extra multiplier on Z for reverse? (80).
+	-- This is proportional to the square of the speed (RelativeVelocity.Magnitude) and opposes the direction of velocity.
+	local DragForce = -CoefDrag * RelativeVelocity * Speed
 
 	-- Calculate Rolling Resistance force.
 	local RollingResistance = -CoefRolling * RelativeVelocity * Vector3.new(0, 0, 1) -- Rolling resistance opposes forward/backward velocity.
